@@ -3,7 +3,7 @@ Contributors: pigeonplatform, sabramedia, mattgeri
 Tags: pigeon, paywall, restrict content, protect posts
 Requires at least: 5.9
 Tested up to: 7.1
-Stable tag: 1.7.1
+Stable tag: 1.8.0
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -47,6 +47,10 @@ rewrite ^wp-content/uploads/(.*\.pdf)$ "index.php?pdf_download=$1" last;
 ```
 
 == Changelog ==
+= 1.8.0 =
+* Added a content feed for Pigeon AI (Settings > Pigeon > Pigeon AI). When it is on, your Pigeon AI service can read your published articles through a private, key-protected address, so readers can ask questions about them. It is off until you turn it on
+* The feed sends new, updated, unpublished and deleted articles, and only the post types you choose (Posts by default). Password-protected posts are never sent
+
 = 1.7.1 =
 * Tested up to WordPress 7.1
 
