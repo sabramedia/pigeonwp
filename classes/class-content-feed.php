@@ -114,9 +114,15 @@ class Content_Feed {
 	public function hooks() {
 		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
 
-		// Change tracking runs whether or not the feed is on, so turning it on later misses nothing.
-		add_action( 'transition_post_status', array( $this, 'stamp_status_change' ), 10, 3 );
-		add_action( 'before_delete_post', array( $this, 'record_deleted' ), 10, 2 );
+		// Change tracking only while the feed is on: a site that never uses it writes nothing. Pigeon
+		// starts with a full import, so turning the feed on later misses nothing; posts deleted while
+		// it was off are caught by starting Pigeon's import over.
+		$settings = self::get_settings();
+
+		if ( ! empty( $settings['enabled'] ) ) {
+			add_action( 'transition_post_status', array( $this, 'stamp_status_change' ), 10, 3 );
+			add_action( 'before_delete_post', array( $this, 'record_deleted' ), 10, 2 );
+		}
 
 		// After Settings registers the page's own sections, so this one comes last.
 		add_action( 'admin_menu', array( $this, 'register_settings' ), 20 );
