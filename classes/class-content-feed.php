@@ -19,6 +19,10 @@ namespace PigeonWP;
  *   GET /wp-json/pigeon/v1/content        the articles (see get_content() for the parameters)
  *   GET /wp-json/pigeon/v1/content/info   site name, counts, the plugin version: a connection test
  *
+ * Which articles Pigeon takes (a publish-date range) and the order of its first import are set in
+ * Pigeon (AI > Settings), not here: Pigeon sends them as published_after, published_before and
+ * order.
+ *
  * Both answer only when the feed is on and the request carries the key, in an X-Pigeon-Key
  * header or as "Authorization: Bearer <key>". Send X-Pigeon-Key: many Apache hosts drop the
  * Authorization header before it reaches PHP.
@@ -218,6 +222,21 @@ class Content_Feed {
 	 * @return void
 	 */
 	public function register_routes() {
+		$range = array(
+			'published_after'  => array(
+				'description'       => 'Only posts published at or after this GMT date (Y-m-d or Y-m-d H:i:s).',
+				'type'              => 'string',
+				'default'           => '',
+				'validate_callback' => array( $this, 'validate_date' ),
+			),
+			'published_before' => array(
+				'description'       => 'Only posts published before this GMT date (Y-m-d or Y-m-d H:i:s).',
+				'type'              => 'string',
+				'default'           => '',
+				'validate_callback' => array( $this, 'validate_date' ),
+			),
+		);
+
 		register_rest_route(
 			self::REST_NAMESPACE,
 			'/content',
@@ -225,18 +244,30 @@ class Content_Feed {
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => array( $this, 'get_content' ),
 				'permission_callback' => array( $this, 'check_key' ),
-				'args'                => array(
+				'args'                => $range + array(
+					'order'    => array(
+						'description' => 'changed: oldest change first, for keeping up to date (since + after). newest or oldest: published posts by publish date, for a first import (cursor).',
+						'type'        => 'string',
+						'default'     => 'changed',
+						'enum'        => array( 'changed', 'newest', 'oldest' ),
+					),
 					'since'    => array(
-						'description'       => 'Return posts changed after this GMT time (Y-m-d H:i:s). Leave out to start from the beginning.',
+						'description'       => 'order=changed: return posts changed after this GMT time (Y-m-d H:i:s). Leave out to start from the beginning.',
 						'type'              => 'string',
 						'default'           => '',
 						'validate_callback' => array( $this, 'validate_time' ),
 					),
 					'after'    => array(
-						'description' => 'With since: of the posts changed exactly at since, return those with a higher ID.',
+						'description' => 'order=changed, with since: of the posts changed exactly at since, return those with a higher ID.',
 						'type'        => 'integer',
 						'default'     => 0,
 						'minimum'     => 0,
+					),
+					'cursor'   => array(
+						'description'       => 'order=newest|oldest: the "next" cursor of the previous page. Leave out to start.',
+						'type'              => 'string',
+						'default'           => '',
+						'validate_callback' => array( $this, 'validate_cursor' ),
 					),
 					'per_page' => array(
 						'type'    => 'integer',
@@ -245,7 +276,7 @@ class Content_Feed {
 						'maximum' => self::PER_PAGE_MAX,
 					),
 					'include'  => array(
-						'description' => 'Comma-separated post IDs: return just these, ignoring the cursor.',
+						'description' => 'Comma-separated post IDs: return just these, ignoring the cursor and the date range.',
 						'type'        => 'string',
 						'default'     => '',
 					),
@@ -260,6 +291,7 @@ class Content_Feed {
 				'methods'             => \WP_REST_Server::READABLE,
 				'callback'            => array( $this, 'get_info' ),
 				'permission_callback' => array( $this, 'check_key' ),
+				'args'                => $range,
 			)
 		);
 	}
@@ -275,6 +307,32 @@ class Content_Feed {
 	 */
 	public function validate_time( $value ) {
 		return '' === $value || (bool) preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $value );
+	}
+
+	/**
+	 * Validate a date limit: a day or a time.
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param string $value The value.
+	 *
+	 * @return bool
+	 */
+	public function validate_date( $value ) {
+		return '' === $value || (bool) preg_match( '/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?$/', $value );
+	}
+
+	/**
+	 * Validate a publish-date cursor: "Y-m-d H:i:s|ID".
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param string $value The value.
+	 *
+	 * @return bool
+	 */
+	public function validate_cursor( $value ) {
+		return '' === $value || (bool) preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\|\d+$/', $value );
 	}
 
 	/**
@@ -323,18 +381,103 @@ class Content_Feed {
 	}
 
 	/**
-	 * Site details and counts, for a connection test.
+	 * The request's date range as SQL on p.post_date_gmt, adding its values to $args.
 	 *
 	 * @since 1.8.0
 	 *
+	 * @param \WP_REST_Request $request The request.
+	 * @param array            $args    Prepare arguments, added to.
+	 *
+	 * @return string " AND ..." or "".
+	 */
+	protected function range_sql( $request, &$args ) {
+		$sql = '';
+
+		foreach ( array(
+			'published_after'  => '>=',
+			'published_before' => '<',
+		) as $param => $operator ) {
+			$value = (string) $request[ $param ];
+
+			if ( '' !== $value ) {
+				$sql   .= " AND p.post_date_gmt {$operator} %s";
+				$args[] = strlen( $value ) === 10 ? $value . ' 00:00:00' : $value;
+			}
+		}
+
+		return $sql;
+	}
+
+	/**
+	 * SQL for the post types served, adding them to $args; NULL when there are none.
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param array $args Prepare arguments, added to.
+	 *
+	 * @return string|null
+	 */
+	protected function type_sql( &$args ) {
+		$post_types = self::get_post_types();
+
+		if ( ! $post_types ) {
+			return null;
+		}
+
+		$args = array_merge( $args, $post_types );
+
+		return 'p.post_type IN (' . implode( ',', array_fill( 0, count( $post_types ), '%s' ) ) . ')';
+	}
+
+	/**
+	 * Site details and counts, for a connection test. "in_range" counts the published posts in the
+	 * request's date range and gives their oldest and newest publish dates.
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param \WP_REST_Request $request The request.
+	 *
 	 * @return \WP_REST_Response
 	 */
-	public function get_info() {
+	public function get_info( $request ) {
+		global $wpdb;
+
 		$counts = array();
 
 		foreach ( self::get_post_types() as $post_type ) {
 			$count                = wp_count_posts( $post_type );
 			$counts[ $post_type ] = isset( $count->publish ) ? (int) $count->publish : 0;
+		}
+
+		$in_range = array(
+			'count'  => 0,
+			'oldest' => null,
+			'newest' => null,
+		);
+		$args     = array();
+		$type_sql = $this->type_sql( $args );
+
+		if ( $type_sql ) {
+			$range_sql = $this->range_sql( $request, $args );
+
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					"SELECT COUNT(*) AS count, MIN( p.post_date_gmt ) AS oldest, MAX( p.post_date_gmt ) AS newest
+					FROM {$wpdb->posts} p
+					WHERE {$type_sql} AND p.post_status = 'publish' AND p.post_password = ''{$range_sql}",
+					$args
+				)
+			);
+			// phpcs:enable
+
+			if ( $row ) {
+				$in_range = array(
+					'count'  => (int) $row->count,
+					'oldest' => $row->oldest,
+					'newest' => $row->newest,
+				);
+			}
 		}
 
 		return $this->private_response(
@@ -344,19 +487,26 @@ class Content_Feed {
 				'plugin_version' => PIGEONWP_VERSION,
 				'post_types'     => self::get_post_types(),
 				'published'      => $counts,
+				'in_range'       => $in_range,
 				'time'           => gmdate( self::CURSOR_FORMAT ),
 			)
 		);
 	}
 
 	/**
-	 * One page of changed posts.
+	 * One page of posts.
 	 *
-	 * Posts come oldest change first. A post that is published and not password protected comes
-	 * with its content ("available": true); any other status comes as a stub, meaning "remove it
-	 * if you have it". Ask for the next page with "next" (since + after), until "next" is null;
-	 * keep the last cursor and start from it next time. Each page also lists the posts deleted
-	 * after since, which are not in the post list.
+	 * With order=changed (the default) it keeps a copy up to date: oldest change first. A post that
+	 * is published and not password protected comes with its content ("available": true); any
+	 * other status comes as a stub, meaning "remove it if you have it". Each page also lists the
+	 * posts deleted after since. Ask for the next page with "next" (since + after) until it is
+	 * null; keep the last cursor and start from it next time.
+	 *
+	 * With order=newest|oldest it is a first import: published posts only, by publish date, with
+	 * "next" as a cursor. Note the time it started and switch to order=changed from there when
+	 * it ends, so nothing changed during it is missed.
+	 *
+	 * published_after and published_before limit both.
 	 *
 	 * @since 1.8.0
 	 *
@@ -365,13 +515,18 @@ class Content_Feed {
 	 * @return \WP_REST_Response
 	 */
 	public function get_content( $request ) {
-		$include = array_filter( array_map( 'absint', explode( ',', (string) $request['include'] ) ) );
-		$since   = '' !== (string) $request['since'] ? (string) $request['since'] : self::CURSOR_BEGINNING;
+		$include  = array_filter( array_map( 'absint', explode( ',', (string) $request['include'] ) ) );
+		$since    = '' !== (string) $request['since'] ? (string) $request['since'] : self::CURSOR_BEGINNING;
+		$order    = (string) $request['order'];
+		$per_page = (int) $request['per_page'];
+		$next     = null;
 
 		if ( $include ) {
-			$rows = $this->changed_rows( $include, '', 0, count( $include ) );
+			$rows = $this->changed_rows( $request, $include, '', 0, count( $include ) );
+		} elseif ( 'changed' === $order ) {
+			$rows = $this->changed_rows( $request, array(), $since, (int) $request['after'], $per_page );
 		} else {
-			$rows = $this->changed_rows( array(), $since, (int) $request['after'], (int) $request['per_page'] );
+			$rows = $this->published_rows( $request, $order, (string) $request['cursor'], $per_page );
 		}
 
 		$items = array();
@@ -385,20 +540,21 @@ class Content_Feed {
 		}
 
 		// The last post's cursor, while a full page came back.
-		$next = null;
-
-		if ( ! $include && count( $rows ) === (int) $request['per_page'] ) {
+		if ( ! $include && count( $rows ) === $per_page ) {
 			$last = end( $rows );
-			$next = array(
+			$next = 'changed' === $order ? array(
 				'since' => $last->changed,
 				'after' => (int) $last->ID,
+			) : array(
+				'cursor' => $last->published . '|' . (int) $last->ID,
 			);
 		}
 
 		return $this->private_response(
 			array(
+				'order'   => $include ? 'include' : $order,
 				'items'   => $items,
-				'deleted' => $include ? array() : $this->deleted_since( $since ),
+				'deleted' => ( $include || 'changed' !== $order ) ? array() : $this->deleted_since( $since ),
 				'next'    => $next,
 				'time'    => gmdate( self::CURSOR_FORMAT ),
 			)
@@ -406,28 +562,40 @@ class Content_Feed {
 	}
 
 	/**
-	 * Post IDs and change times, oldest change first: the given IDs, or those after the cursor.
+	 * The change-time expression: the later of post_modified_gmt and the status-change stamp.
 	 *
 	 * @since 1.8.0
 	 *
-	 * @param array  $post_ids Post IDs to return instead of using the cursor.
-	 * @param string $since    Cursor: changed after this GMT time...
-	 * @param int    $after    ...or exactly at it with a higher ID.
-	 * @param int    $limit    The most rows to return.
+	 * @return string
+	 */
+	protected function changed_sql() {
+		return "GREATEST( CAST( p.post_modified_gmt AS CHAR ), COALESCE( m.meta_value, '" . self::CURSOR_BEGINNING . "' ) )";
+	}
+
+	/**
+	 * Post IDs and change times, oldest change first: the given IDs, or those after the cursor
+	 * and in the request's date range.
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param \WP_REST_Request $request  The request (its date range).
+	 * @param array            $post_ids Post IDs to return instead of using the cursor.
+	 * @param string           $since    Cursor: changed after this GMT time...
+	 * @param int              $after    ...or exactly at it with a higher ID.
+	 * @param int              $limit    The most rows to return.
 	 *
 	 * @return array Rows with ID and changed.
 	 */
-	protected function changed_rows( $post_ids, $since, $after, $limit ) {
+	protected function changed_rows( $request, $post_ids, $since, $after, $limit ) {
 		global $wpdb;
 
-		$post_types = self::get_post_types();
+		$changed  = $this->changed_sql();
+		$args     = array( self::CHANGED_META );
+		$type_sql = $this->type_sql( $args );
 
-		if ( ! $post_types ) {
+		if ( ! $type_sql ) {
 			return array();
 		}
-
-		$changed = "GREATEST( CAST( p.post_modified_gmt AS CHAR ), COALESCE( m.meta_value, '" . self::CURSOR_BEGINNING . "' ) )";
-		$args    = array_merge( array( self::CHANGED_META ), $post_types );
 
 		if ( $post_ids ) {
 			$cursor_sql = 'p.ID IN (' . implode( ',', array_fill( 0, count( $post_ids ), '%d' ) ) . ')';
@@ -435,22 +603,75 @@ class Content_Feed {
 		} else {
 			// Settled changes only: a new scheduled post's post_modified is its future publish
 			// time, and a post saved this very second may not be the last one saved in it.
-			$cursor_sql = "( {$changed} > %s OR ( {$changed} = %s AND p.ID > %d ) ) AND {$changed} <= %s";
-			$args       = array_merge( $args, array( $since, $since, $after, gmdate( self::CURSOR_FORMAT, time() - self::SETTLE ) ) );
+			$cursor_sql  = "( {$changed} > %s OR ( {$changed} = %s AND p.ID > %d ) ) AND {$changed} <= %s";
+			$args        = array_merge( $args, array( $since, $since, $after, gmdate( self::CURSOR_FORMAT, time() - self::SETTLE ) ) );
+			$cursor_sql .= $this->range_sql( $request, $args );
 		}
 
 		$args[] = $limit;
 
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 		return (array) $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT p.ID, {$changed} AS changed
 				FROM {$wpdb->posts} p
 				LEFT JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = %s
-				WHERE p.post_type IN (" . implode( ',', array_fill( 0, count( $post_types ), '%s' ) ) . ")
+				WHERE {$type_sql}
 					AND p.post_status NOT IN ( 'auto-draft', 'inherit' )
 					AND {$cursor_sql}
 				ORDER BY changed ASC, p.ID ASC
+				LIMIT %d",
+				$args
+			)
+		);
+		// phpcs:enable
+	}
+
+	/**
+	 * Published posts by publish date, newest or oldest first, after a cursor ("date|ID") and in
+	 * the request's date range.
+	 *
+	 * @since 1.8.0
+	 *
+	 * @param \WP_REST_Request $request The request (its date range).
+	 * @param string           $order   newest or oldest.
+	 * @param string           $cursor  The previous page's last "published|ID", or "".
+	 * @param int              $limit   The most rows to return.
+	 *
+	 * @return array Rows with ID, published and changed.
+	 */
+	protected function published_rows( $request, $order, $cursor, $limit ) {
+		global $wpdb;
+
+		$changed  = $this->changed_sql();
+		$args     = array( self::CHANGED_META );
+		$type_sql = $this->type_sql( $args );
+
+		if ( ! $type_sql ) {
+			return array();
+		}
+
+		$where = $type_sql . " AND p.post_status = 'publish' AND p.post_password = ''" . $this->range_sql( $request, $args );
+		$dir   = 'newest' === $order ? 'DESC' : 'ASC';
+
+		if ( '' !== $cursor ) {
+			list( $date, $id ) = explode( '|', $cursor );
+
+			$op     = 'newest' === $order ? '<' : '>';
+			$where .= " AND ( p.post_date_gmt {$op} %s OR ( p.post_date_gmt = %s AND p.ID {$op} %d ) )";
+			$args   = array_merge( $args, array( $date, $date, (int) $id ) );
+		}
+
+		$args[] = $limit;
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+		return (array) $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT p.ID, CAST( p.post_date_gmt AS CHAR ) AS published, {$changed} AS changed
+				FROM {$wpdb->posts} p
+				LEFT JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = %s
+				WHERE {$where}
+				ORDER BY p.post_date_gmt {$dir}, p.ID {$dir}
 				LIMIT %d",
 				$args
 			)
